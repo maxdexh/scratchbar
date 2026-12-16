@@ -2,12 +2,11 @@ use crate::controller::desktop::{BasicDesktopState, BasicWorkspace, WorkspaceId}
 use crate::controller::utils::ReloadRx;
 use crate::utils::ResultExt;
 use anyhow::Context;
-use futures::StreamExt;
 use serde::Deserialize;
 use std::collections::{HashMap, hash_map};
 use std::path;
 use std::sync::{Arc, OnceLock};
-use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
@@ -16,6 +15,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 struct Instance {
     command: Box<path::Path>,
+    event: Box<path::Path>,
 }
 
 fn mk_default_instance() -> anyhow::Result<Instance> {
@@ -29,6 +29,7 @@ fn mk_default_instance() -> anyhow::Result<Instance> {
     base_path.push(inst_sign);
 
     Ok(Instance {
+        event: base_path.join(".socket2.sock").into(),
         command: {
             base_path.push(".socket.sock");
             base_path.into()
@@ -127,77 +128,144 @@ pub struct WorkspaceBasic {
     pub name: String,
 }
 
+struct Events {
+    _events_bg: AbortOnDropHandle<()>,
+    ws_rx: watch::Receiver<()>,
+    mon_rx: watch::Receiver<()>,
+}
+
+fn listen_events(inst: Arc<Instance>) -> Events {
+    let (ws_tx, ws_rx) = watch::channel(());
+    let (mon_tx, mon_rx) = watch::channel(());
+
+    let read_loop = async move || -> anyhow::Result<()> {
+        let mut stream = UnixStream::connect(&inst.event).await?;
+        stream.shutdown().await?;
+
+        let mut stream = tokio::io::BufReader::new(stream);
+
+        let mut line = String::new();
+        loop {
+            if stream.read_line(&mut line).await? == 0 || !line.ends_with('\n') {
+                log::debug!("Reached EOF in hyprland event stream");
+                return Ok(());
+            }
+            log::trace!("Hyprland event: {}", line.trim());
+
+            for ev in &[
+                "createworkspace",
+                "destroyworkspace",
+                "moveworkspace",
+                "renameworkspace",
+            ] {
+                if line.starts_with(ev) {
+                    ws_tx.send_modify(|_| {});
+                }
+            }
+
+            for ev in &[
+                "workspace", //
+                "focusedmon",
+                "monitoradded",
+                "monitorremoved",
+            ] {
+                if line.starts_with(ev) {
+                    mon_tx.send_modify(|_| {});
+                }
+            }
+
+            line.clear();
+        }
+    };
+
+    let handle = tokio::spawn(async move {
+        loop {
+            read_loop().await.ok_or_log();
+            tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+        }
+    });
+
+    Events {
+        _events_bg: AbortOnDropHandle::new(handle),
+        ws_rx,
+        mon_rx,
+    }
+}
+
 async fn run_bg(basic_tx: watch::Sender<BasicDesktopState>, mut reload_rx: ReloadRx) {
-    let ev_rx = hyprland::event_listener::EventStream::new()
-        .filter_map(async |res| res.context("Hyprland error").ok_or_log());
-    tokio::pin!(ev_rx);
+    let inst = Arc::new(loop {
+        if let Some(inst) = mk_default_instance().ok_or_log() {
+            break inst;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+    });
 
     let mut workspaces = Default::default();
 
     // monitor id -> (monitor name, active workspace name)
     let mut monitors = HashMap::new();
 
+    let Events {
+        _events_bg,
+        mut ws_rx,
+        mut mon_rx,
+    } = listen_events(inst.clone());
+
+    ws_rx.mark_changed();
+    mon_rx.mark_changed();
+
     loop {
-        type HyprEvent = hyprland::event_listener::Event;
-        let (upd_wss, upd_mons) = tokio::select! {
+        let (ws_upd, mon_upd) = tokio::select! {
             Some(()) = reload_rx.wait() => (true, true),
-            Some(ev) = ev_rx.next() => match ev {
-                HyprEvent::MonitorAdded(_) => (false, true),
-                HyprEvent::ActiveMonitorChanged(_) => (false, true),
-                HyprEvent::MonitorRemoved(_) => (false, true),
-                HyprEvent::WorkspaceChanged(_) => (false, true),
-
-                HyprEvent::WorkspaceMoved(_) => (true, false),
-                HyprEvent::WorkspaceAdded(_) => (true, false),
-                HyprEvent::WorkspaceDeleted(_) => (true, false),
-                HyprEvent::WorkspaceRenamed(_) => (true, false),
-
-                _ => continue,
-            },
+            Ok(()) = ws_rx.changed() => (true, false),
+            Ok(()) = mon_rx.changed() => (false, true),
+            else => break,
         };
 
         futures::future::join(
             async {
-                if upd_wss {
-                    let Some(wss) = with_default_instance(async |inst| {
-                        inst.hyprctl_json::<Vec<Workspace>>("j/workspaces").await
-                    })
-                    .await
-                    .context("Failed to fetch workspaces")
-                    .ok_or_log() else {
-                        return;
-                    };
-                    workspaces = wss;
+                if !ws_rx.borrow_and_update().has_changed() && !ws_upd {
+                    return;
                 }
+                let Some(wss) = with_default_instance(async |inst| {
+                    inst.hyprctl_json::<Vec<Workspace>>("j/workspaces").await
+                })
+                .await
+                .context("Failed to fetch workspaces")
+                .ok_or_log() else {
+                    return;
+                };
+                workspaces = wss;
             },
             async {
-                if upd_mons {
-                    let Some(mrs) = with_default_instance(async |inst| {
-                        inst.hyprctl_json::<Vec<Monitor>>("j/monitors all").await
-                    })
-                    .await
-                    .context("Failed to fetch monitors")
-                    .ok_or_log() else {
-                        return;
-                    };
-                    for Monitor {
-                        id,
-                        name,
-                        active_workspace,
-                        ..
-                    } in mrs
-                    {
-                        match monitors.entry(id) {
-                            hash_map::Entry::Occupied(mut e) => {
-                                let (mname, mactive) = e.get_mut();
-                                *mactive = active_workspace.name;
-                                if mname as &str != name.as_str() {
-                                    *mname = Arc::<str>::from(name.as_str());
-                                }
+                if !mon_rx.borrow_and_update().has_changed() && !mon_upd {
+                    return;
+                }
+                let Some(mrs) = with_default_instance(async |inst| {
+                    inst.hyprctl_json::<Vec<Monitor>>("j/monitors all").await
+                })
+                .await
+                .context("Failed to fetch monitors")
+                .ok_or_log() else {
+                    return;
+                };
+                for Monitor {
+                    id,
+                    name,
+                    active_workspace,
+                    ..
+                } in mrs
+                {
+                    match monitors.entry(id) {
+                        hash_map::Entry::Occupied(mut e) => {
+                            let (mname, mactive) = e.get_mut();
+                            *mactive = active_workspace.name;
+                            if mname as &str != name.as_str() {
+                                *mname = Arc::<str>::from(name.as_str());
                             }
-                            hash_map::Entry::Vacant(e) => {
-                                e.insert((name.into(), active_workspace.name));
-                            }
+                        }
+                        hash_map::Entry::Vacant(e) => {
+                            e.insert((name.into(), active_workspace.name));
                         }
                     }
                 }

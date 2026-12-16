@@ -34,10 +34,6 @@ base64 = { version = "0.23.1" }
 unicode-segmentation = "1.13.3"
 
 chrono = { version = "0.4.45", default-features = false }
-hyprland = { version = "0.4.0-beta.3", features = [
-    "async-lite",
-    "listener",
-], default-features = false }
 # feature required for Option<T> decoder
 zbus = { version = "6.2.0", features = ["option-as-array"] }
 libpulse-binding = "2.30.1"
