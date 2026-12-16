@@ -5,7 +5,7 @@ use anyhow::Context;
 use serde::Deserialize;
 use std::collections::{HashMap, hash_map};
 use std::path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
@@ -13,43 +13,28 @@ use tokio_util::task::AbortOnDropHandle;
 
 // TODO: Detailed state (on hover/right click), including windows/clients, maybe using icons?
 
-struct Instance {
+pub struct Instance {
     command: Box<path::Path>,
     event: Box<path::Path>,
 }
-
-fn mk_default_instance() -> anyhow::Result<Instance> {
-    let var = |name| std::env::var_os(name).ok_or_else(|| anyhow::anyhow!("Missing ${name}"));
-
-    let runtime_dir = var("XDG_RUNTIME_DIR")?;
-    let inst_sign = var("HYPRLAND_INSTANCE_SIGNATURE")?;
-
-    let mut base_path = path::PathBuf::from(runtime_dir);
-    base_path.push("hypr");
-    base_path.push(inst_sign);
-
-    Ok(Instance {
-        event: base_path.join(".socket2.sock").into(),
-        command: {
-            base_path.push(".socket.sock");
-            base_path.into()
-        },
-    })
-}
-
-fn default_instance() -> anyhow::Result<&'static Instance> {
-    static INST: OnceLock<Instance> = OnceLock::new();
-    if let Some(inst) = INST.get() {
-        return Ok(inst);
+impl Instance {
+    pub fn from_base_path(base: &path::Path) -> Self {
+        Self {
+            command: base.join(".socket.sock").into(),
+            event: base.join(".socket2.sock").into(),
+        }
     }
+    pub fn mk_default() -> anyhow::Result<Self> {
+        let var = |name| std::env::var_os(name).ok_or_else(|| anyhow::anyhow!("Missing ${name}"));
 
-    let inst = mk_default_instance()?;
-    Ok(INST.get_or_init(|| inst))
-}
-async fn with_default_instance<T>(
-    f: impl AsyncFnOnce(&Instance) -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    f(default_instance()?).await
+        let runtime_dir = var("XDG_RUNTIME_DIR")?;
+        let inst_sign = var("HYPRLAND_INSTANCE_SIGNATURE")?;
+
+        let mut base = path::PathBuf::from(runtime_dir);
+        base.push("hypr");
+        base.push(inst_sign);
+        Ok(Self::from_base_path(&base))
+    }
 }
 
 impl Instance {
@@ -90,18 +75,20 @@ impl Instance {
 
 pub struct HyprClient {
     pub basic_rx: watch::Receiver<BasicDesktopState>,
+    instance: Option<Arc<Instance>>,
     _background: AbortOnDropHandle<()>,
 }
 impl HyprClient {
     pub fn switch_workspace(&self, id: WorkspaceId) {
+        let Some(inst) = self.instance.clone() else {
+            log::error!("no hyprland instance");
+            return;
+        };
         tokio::spawn(async move {
-            with_default_instance(async |inst| {
-                inst.hyprctl_okay(format!(
-                    "eval hl.dispatch(hl.dsp.focus({{workspace=\"{}\"}}))",
-                    id.as_str()
-                ))
-                .await
-            })
+            inst.hyprctl_okay(format!(
+                "eval hl.dispatch(hl.dsp.focus({{workspace=\"{}\"}}))",
+                id.as_str()
+            ))
             .await
             .ok_or_log();
         });
@@ -192,13 +179,14 @@ fn listen_events(inst: Arc<Instance>) -> Events {
     }
 }
 
-async fn run_bg(basic_tx: watch::Sender<BasicDesktopState>, mut reload_rx: ReloadRx) {
-    let inst = Arc::new(loop {
-        if let Some(inst) = mk_default_instance().ok_or_log() {
-            break inst;
-        }
-        tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-    });
+async fn run_bg(
+    inst: Option<Arc<Instance>>,
+    basic_tx: watch::Sender<BasicDesktopState>,
+    mut reload_rx: ReloadRx,
+) {
+    let Some(inst) = inst else {
+        return;
+    };
 
     let mut workspaces = Default::default();
 
@@ -227,12 +215,12 @@ async fn run_bg(basic_tx: watch::Sender<BasicDesktopState>, mut reload_rx: Reloa
                 if !ws_rx.borrow_and_update().has_changed() && !ws_upd {
                     return;
                 }
-                let Some(wss) = with_default_instance(async |inst| {
-                    inst.hyprctl_json::<Vec<Workspace>>("j/workspaces").await
-                })
-                .await
-                .context("Failed to fetch workspaces")
-                .ok_or_log() else {
+                let Some(wss) = inst
+                    .hyprctl_json::<Vec<Workspace>>("j/workspaces")
+                    .await
+                    .context("Failed to fetch workspaces")
+                    .ok_or_log()
+                else {
                     return;
                 };
                 workspaces = wss;
@@ -241,12 +229,12 @@ async fn run_bg(basic_tx: watch::Sender<BasicDesktopState>, mut reload_rx: Reloa
                 if !mon_rx.borrow_and_update().has_changed() && !mon_upd {
                     return;
                 }
-                let Some(mrs) = with_default_instance(async |inst| {
-                    inst.hyprctl_json::<Vec<Monitor>>("j/monitors all").await
-                })
-                .await
-                .context("Failed to fetch monitors")
-                .ok_or_log() else {
+                let Some(mrs) = inst
+                    .hyprctl_json::<Vec<Monitor>>("j/monitors all")
+                    .await
+                    .context("Failed to fetch monitors")
+                    .ok_or_log()
+                else {
                     return;
                 };
                 for Monitor {
@@ -297,9 +285,20 @@ async fn run_bg(basic_tx: watch::Sender<BasicDesktopState>, mut reload_rx: Reloa
 }
 
 pub fn connect(reload_rx: ReloadRx) -> HyprClient {
+    let instance = Instance::mk_default()
+        .context("Failed to initialize hyprland instance")
+        .ok_or_log()
+        .map(Arc::new);
+
     let (basic_tx, basic_rx) = watch::channel(BasicDesktopState::default());
+
     HyprClient {
-        _background: AbortOnDropHandle::new(tokio::spawn(run_bg(basic_tx, reload_rx))),
+        _background: AbortOnDropHandle::new(tokio::spawn(run_bg(
+            instance.clone(),
+            basic_tx,
+            reload_rx,
+        ))),
+        instance,
         basic_rx,
     }
 }
