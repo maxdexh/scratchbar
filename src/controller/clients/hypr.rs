@@ -3,14 +3,89 @@ use crate::controller::utils::ReloadRx;
 use crate::utils::ResultExt;
 use anyhow::Context;
 use futures::StreamExt;
-use hyprland::data::*;
-use hyprland::shared::{HyprData, HyprDataVec};
-use std::collections::HashMap;
-use std::sync::Arc;
+use serde::Deserialize;
+use std::collections::{HashMap, hash_map};
+use std::path;
+use std::sync::{Arc, OnceLock};
+use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
+use tokio::net::UnixStream;
 use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 
 // TODO: Detailed state (on hover/right click), including windows/clients, maybe using icons?
+
+struct Instance {
+    command: Box<path::Path>,
+}
+
+fn mk_default_instance() -> anyhow::Result<Instance> {
+    let var = |name| std::env::var_os(name).ok_or_else(|| anyhow::anyhow!("Missing ${name}"));
+
+    let runtime_dir = var("XDG_RUNTIME_DIR")?;
+    let inst_sign = var("HYPRLAND_INSTANCE_SIGNATURE")?;
+
+    let mut base_path = path::PathBuf::from(runtime_dir);
+    base_path.push("hypr");
+    base_path.push(inst_sign);
+
+    Ok(Instance {
+        command: {
+            base_path.push(".socket.sock");
+            base_path.into()
+        },
+    })
+}
+
+fn default_instance() -> anyhow::Result<&'static Instance> {
+    static INST: OnceLock<Instance> = OnceLock::new();
+    if let Some(inst) = INST.get() {
+        return Ok(inst);
+    }
+
+    let inst = mk_default_instance()?;
+    Ok(INST.get_or_init(|| inst))
+}
+async fn with_default_instance<T>(
+    f: impl AsyncFnOnce(&Instance) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    f(default_instance()?).await
+}
+
+impl Instance {
+    async fn hyprctl_impl<T>(
+        &self,
+        cmd: impl AsRef<[u8]>,
+        then: impl AsyncFnOnce(UnixStream) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut stream = UnixStream::connect(&self.command).await?;
+        stream.write_all(cmd.as_ref()).await?;
+        stream.shutdown().await?;
+        then(stream).await
+    }
+    async fn hyprctl_okay(&self, cmd: impl AsRef<[u8]>) -> anyhow::Result<()> {
+        self.hyprctl_impl(cmd, async |mut stream| {
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).await?;
+            if resp == "ok" {
+                Ok(())
+            } else {
+                Err(anyhow::Error::msg(resp))
+            }
+        })
+        .await
+    }
+    async fn hyprctl_json<T: serde::de::DeserializeOwned>(
+        &self,
+        cmd: impl AsRef<[u8]>,
+    ) -> anyhow::Result<T> {
+        self.hyprctl_impl(cmd, async |mut stream| {
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).await?;
+            serde_json::from_str(&resp).with_context(|| format!("Failed to parse json: {resp}"))
+        })
+        .await
+    }
+}
 
 pub struct HyprClient {
     pub basic_rx: watch::Receiver<BasicDesktopState>,
@@ -19,15 +94,37 @@ pub struct HyprClient {
 impl HyprClient {
     pub fn switch_workspace(&self, id: WorkspaceId) {
         tokio::spawn(async move {
-            hyprland::dispatch::Dispatch::call_async(hyprland::dispatch::DispatchType::Workspace(
-                // HACK: workspace ids do not work correctly, so we use the name instead
-                // (see creation of BasicWorkspace)
-                hyprland::dispatch::WorkspaceIdentifierWithSpecial::Name(id.as_str()),
-            ))
+            with_default_instance(async |inst| {
+                inst.hyprctl_okay(format!(
+                    "eval hl.dispatch(hl.dsp.focus({{workspace=\"{}\"}}))",
+                    id.as_str()
+                ))
+                .await
+            })
             .await
             .ok_or_log();
         });
     }
+}
+
+pub type RawMonitorId = i128;
+
+#[derive(Deserialize)]
+pub struct Monitor {
+    pub id: RawMonitorId,
+    pub name: String,
+    #[serde(rename = "activeWorkspace")]
+    pub active_workspace: WorkspaceBasic,
+}
+#[derive(Deserialize)]
+pub struct Workspace {
+    pub name: String,
+    #[serde(rename = "monitorID")]
+    pub monitor_id: Option<RawMonitorId>,
+}
+#[derive(Deserialize)]
+pub struct WorkspaceBasic {
+    pub name: String,
 }
 
 async fn run_bg(basic_tx: watch::Sender<BasicDesktopState>, mut reload_rx: ReloadRx) {
@@ -36,6 +133,8 @@ async fn run_bg(basic_tx: watch::Sender<BasicDesktopState>, mut reload_rx: Reloa
     tokio::pin!(ev_rx);
 
     let mut workspaces = Default::default();
+
+    // monitor id -> (monitor name, active workspace name)
     let mut monitors = HashMap::new();
 
     loop {
@@ -60,21 +159,25 @@ async fn run_bg(basic_tx: watch::Sender<BasicDesktopState>, mut reload_rx: Reloa
         futures::future::join(
             async {
                 if upd_wss {
-                    let Ok(wss) = Workspaces::get_async()
-                        .await
-                        .map_err(|err| log::error!("Failed to fetch workspaces: {err}"))
-                    else {
+                    let Some(wss) = with_default_instance(async |inst| {
+                        inst.hyprctl_json::<Vec<Workspace>>("j/workspaces").await
+                    })
+                    .await
+                    .context("Failed to fetch workspaces")
+                    .ok_or_log() else {
                         return;
                     };
-                    workspaces = wss.to_vec();
+                    workspaces = wss;
                 }
             },
             async {
                 if upd_mons {
-                    let Ok(mrs) = Monitors::get_async()
-                        .await
-                        .map_err(|err| log::error!("Failed to fetch monitors: {err}"))
-                    else {
+                    let Some(mrs) = with_default_instance(async |inst| {
+                        inst.hyprctl_json::<Vec<Monitor>>("j/monitors all").await
+                    })
+                    .await
+                    .context("Failed to fetch monitors")
+                    .ok_or_log() else {
                         return;
                     };
                     for Monitor {
@@ -84,15 +187,18 @@ async fn run_bg(basic_tx: watch::Sender<BasicDesktopState>, mut reload_rx: Reloa
                         ..
                     } in mrs
                     {
-                        monitors
-                            .entry(id)
-                            .and_modify(|(mname, mactive)| {
-                                *mactive = active_workspace.id;
+                        match monitors.entry(id) {
+                            hash_map::Entry::Occupied(mut e) => {
+                                let (mname, mactive) = e.get_mut();
+                                *mactive = active_workspace.name;
                                 if mname as &str != name.as_str() {
                                     *mname = Arc::<str>::from(name.as_str());
                                 }
-                            })
-                            .or_insert_with(|| (name.into(), active_workspace.id));
+                            }
+                            hash_map::Entry::Vacant(e) => {
+                                e.insert((name.into(), active_workspace.name));
+                            }
+                        }
                     }
                 }
             },
@@ -103,19 +209,15 @@ async fn run_bg(basic_tx: watch::Sender<BasicDesktopState>, mut reload_rx: Reloa
             .iter()
             .map(
                 |Workspace {
-                     id,
-                     name,
-                     monitor_id,
-                     ..
+                     name, monitor_id, ..
                  }| {
+                    // TODO: String interning
                     let mon = monitor_id.and_then(|id| monitors.get(&id));
                     BasicWorkspace {
-                        // HACK: workspace ids do not work correctly, so we use the name instead
-                        // (see switch_workspace)
                         id: name.as_str().into(),
                         name: name.as_str().into(),
                         monitor: mon.as_ref().map(|(name, _)| name.clone()),
-                        is_active: mon.is_some_and(|(_, active_id)| active_id == id),
+                        is_active: mon.is_some_and(|(_, active_id)| active_id == name),
                     }
                 },
             )
